@@ -1,0 +1,36 @@
+name: Build & Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build app bundle
+        run: |
+          set -e
+          mkdir -p DeepSeekBalance.app/Contents/MacOS DeepSeekBalance.app/Contents/Resources
+          cp Info.plist DeepSeekBalance.app/Contents/Info.plist
+          cp AppIcon.icns DeepSeekBalance.app/Contents/Resources/AppIcon.icns
+          swiftc -O -swift-version 5 main.swift -o DeepSeekBalance.app/Contents/MacOS/DeepSeekBalance
+          codesign --force -s - DeepSeekBalance.app
+
+      - name: Package zip
+        run: |
+          set -e
+          VERSION="${GITHUB_REF_NAME#v}"
+          zip -ry "DeepSeekBalance-v${VERSION}.zip" DeepSeekBalance.app 使用说明.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DeepSeekBalance-*.zip
+          generate_release_notes: true
