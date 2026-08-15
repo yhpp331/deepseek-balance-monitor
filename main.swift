@@ -37,6 +37,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var wasBelowThreshold = false
     private var firstRefreshDone = false
 
+    // DeepSeek Harness 集成
+    private var harnessRunning = false
+    private var harnessTimer: Timer?
+
     private var threshold: Double {
         get { UserDefaults.standard.object(forKey: "threshold") as? Double ?? defaultThreshold }
         set { UserDefaults.standard.set(newValue, forKey: "threshold") }
@@ -66,6 +70,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         t.tolerance = 60
         timer = t
+
+        // Harness 状态检测（每 5 秒）
+        checkHarness()
+        let ht = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.checkHarness()
+        }
+        ht.tolerance = 2
+        harnessTimer = ht
     }
 
     // MARK: - 数据
@@ -128,6 +140,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wasBelowThreshold = below
     }
 
+    // MARK: - DeepSeek Harness 控制
+
+    private var harnessLogPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return home + "/Library/Logs/DeepSeekBalance/dsh.log"
+    }
+
+    /// 检测 Harness 是否在运行（3080 端口监听 + dsh 进程）
+    /// 注意：pgrep 模式用 [d]sh 技巧避免匹配到执行命令的 shell 自身
+    func checkHarness() {
+        let running = shell("lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null | head -1") != nil
+            || shell("pgrep -f '[d]sh web' 2>/dev/null | head -1") != nil
+        if running != harnessRunning {
+            harnessRunning = running
+            DispatchQueue.main.async { [weak self] in
+                self?.updateUI()
+            }
+        }
+    }
+
+    /// 启动 Harness（后台，日志落盘）
+    /// 注意：app 由 launchd 拉起，PATH 很干净；npm 位置需探测（常见安装路径 + command -v）
+    /// 未装 Node.js 的机器会在日志中看到 "npm: command not found" 类错误
+    func startHarness() {
+        // 常见 npm 安装位置（按优先级），command -v 兜底当前环境
+        // setopt NULL_GLOB 防止 zsh 对无匹配 glob（如未装 nvm）直接报错中断
+        // 注意：npm 是 #!/usr/bin/env node 软链，必须把 node 所在目录加入 PATH 才能跑
+        let cmd = """
+        setopt NULL_GLOB 2>/dev/null
+        NPM=""
+        for p in "$HOME/.hermes/node/bin/npm" "/opt/homebrew/bin/npm" "/usr/local/bin/npm" "$HOME/.nvm/versions/node"/*/bin/npm "$HOME/.volta/bin/npm" "$HOME/.fnm/aliases/default/bin/npm" "$HOME/.bun/bin/npm"; do
+          [ -x "$p" ] && NPM="$p" && break
+        done
+        [ -z "$NPM" ] && NPM="$(command -v npm 2>/dev/null)"
+        if [ -z "$NPM" ]; then
+          echo "[DeepSeekBalance] 未找到 npm，请先安装 Node.js (https://nodejs.org)" >> "\(harnessLogPath)"
+          exit 1
+        fi
+        export PATH="$(dirname "$NPM"):$PATH"
+        mkdir -p "$HOME/Library/Logs/DeepSeekBalance"
+        cd ~ && nohup npm exec @deepseek-ai/dsh web >> "\(harnessLogPath)" 2>&1 &
+        """
+        _ = shell(cmd)
+        // 稍后自动打开网页
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.checkHarness()
+            if let url = URL(string: "http://127.0.0.1:3080") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    /// 停止 Harness（杀 3080 监听进程 + dsh 进程树）
+    func stopHarness() {
+        // 先杀监听 3080 的 node 进程
+        _ = shell("lsof -tiTCP:3080 -sTCP:LISTEN 2>/dev/null | xargs kill 2>/dev/null")
+        // 再杀 npm exec 父进程（[d]sh 防自匹配）
+        _ = shell("pkill -f '[d]sh web' 2>/dev/null")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.checkHarness()
+        }
+    }
+
+    /// 执行 shell 命令，返回 stdout 首行（无输出返回 nil）
+    private func shell(_ command: String) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", command]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do {
+            try process.run()
+            process.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let out = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (out?.isEmpty ?? true) ? nil : out
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - UI
 
     private func updateUI() {
@@ -135,10 +230,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let info = currentInfo, let total = Double(info.totalBalance) {
             let isLow = total < threshold
-            button.attributedTitle = NSAttributedString(
+            let dot = harnessRunning ? "● " : "○ "
+            let dotColor: NSColor = harnessRunning ? .systemGreen : .tertiaryLabelColor
+            let attr = NSMutableAttributedString(
+                string: dot,
+                attributes: titleAttrs(color: dotColor)
+            )
+            attr.append(NSAttributedString(
                 string: String(format: "¥%.2f", total),
                 attributes: titleAttrs(color: isLow ? .systemRed : .labelColor)
-            )
+            ))
+            button.attributedTitle = attr
+            button.toolTip = harnessRunning
+                ? "DeepSeek 余额 | Harness 运行中"
+                : "DeepSeek 余额 | Harness 已停止"
         } else {
             button.attributedTitle = NSAttributedString(
                 string: lastError != nil ? "¥--" : "¥…",
@@ -217,6 +322,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        // DeepSeek Harness 控制
+        let harnessState = harnessRunning ? "● DeepSeek Harness: 运行中" : "○ DeepSeek Harness: 已停止"
+        let stateItem = disabledItem(harnessState)
+        stateItem.attributedTitle = NSAttributedString(string: harnessState, attributes: [
+            .foregroundColor: harnessRunning ? NSColor.systemGreen : NSColor.secondaryLabelColor
+        ])
+        menu.addItem(stateItem)
+
+        let toggleItem = NSMenuItem(
+            title: harnessRunning ? "关闭 Harness" : "开启 Harness",
+            action: #selector(toggleHarness),
+            keyEquivalent: "h"
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        let openWebItem = NSMenuItem(title: "打开 Harness 网页", action: #selector(openHarnessWeb), keyEquivalent: "")
+        openWebItem.target = self
+        menu.addItem(openWebItem)
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -279,6 +406,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quitApp() {
         NSApp.terminate(nil)
+    }
+
+    @objc private func toggleHarness() {
+        if harnessRunning {
+            stopHarness()
+        } else {
+            startHarness()
+        }
+        rebuildMenu()
+    }
+
+    @objc private func openHarnessWeb() {
+        if let url = URL(string: "http://127.0.0.1:3080") {
+            NSWorkspace.shared.open(url)
+        }
     }
 }
 
